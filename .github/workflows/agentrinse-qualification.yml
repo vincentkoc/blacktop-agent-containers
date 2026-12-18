@@ -1,0 +1,51 @@
+name: AgentRinse integration test
+on:
+  push:
+    branches: [proof/agentrinse-typescript-gemini-consent]
+permissions:
+  contents: read
+jobs:
+  template:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Build and exercise the TypeScript Dev Container
+        run: |
+          npm install -g @devcontainers/cli
+          python3 - <<'PY'
+          import json,pathlib,shutil
+          root=pathlib.Path("src/typescript")
+          manifest=json.loads((root/"devcontainer-template.json").read_text())
+          for p in (root/".devcontainer").glob("*"):
+              if not p.is_file(): continue
+              text=p.read_text()
+              for name,opt in manifest["options"].items():
+                  value=opt["default"]
+                  text=text.replace("${templateOption:"+name+"}",str(value).lower() if isinstance(value,bool) else str(value))
+              p.write_text(text.replace("ghcr.io/blacktop/agent-containers/firewall:1","./features/firewall"))
+          shutil.copytree("src/features/firewall",root/".devcontainer/features/firewall")
+          shutil.copytree("src/features/firewall",root.parent/".devcontainer/features/firewall")
+          shutil.copytree("test/typescript",root/"test-project")
+          PY
+          mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
+          touch "$HOME/.claude.json" "$HOME/.gitignore_global" "$HOME/.gemini/.extensions-installed"
+          git -C src/typescript init
+      - name: Start the template with its normal lifecycle commands
+        timeout-minutes: 10
+        run: devcontainer up --workspace-folder src/typescript > "$RUNNER_TEMP/agentrinse-container.json"
+      - name: Run the repository smoke test as the remote user
+        timeout-minutes: 4
+        run: devcontainer exec --workspace-folder src/typescript bash test-project/test.sh
+      - name: Exercise the Gemini trust decision in a fresh profile
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          container=$(jq -er '.containerId' "$RUNNER_TEMP/agentrinse-container.json")
+          docker stop "$container"
+          rm "$HOME/.gemini/.extensions-installed"
+          sudo apt-get -qq install -y python3-pexpect
+          /usr/bin/python3 .github/agentrinse-fresh-container.py
+          devcontainer exec --workspace-folder src/typescript bash test-project/test.sh
